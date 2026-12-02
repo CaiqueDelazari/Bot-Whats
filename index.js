@@ -169,7 +169,45 @@ function getWAVersion() {
   return waVersionPromise;
 }
 
+// ── Versão recusada (code=405) ──────────────────────────────────────────────
+// Buscar só no boot tem o avesso: quando a WhatsApp aposenta a versão, TODAS
+// as sessões caem com 405 e ficam reconectando a cada 30s com a mesma versão
+// recusada — para sempre, sem gerar QR, até alguém reiniciar o bot. Foi o que
+// derrubou barbearias e restaurantes juntos em 30/11/2026, às 21h20, com o bot
+// no ar havia 7 dias; só voltou com restart manual no Railway.
+//
+// Agora o 405 joga fora a versão guardada, e a próxima reconexão busca a atual.
+// Várias sessões caem no mesmo segundo, então a busca tem intervalo mínimo:
+// as outras reaproveitam a promessa da primeira. Se a busca falhar (devolve o
+// fallback embutido, `isLatest:false`), mantém a versão que já tinha — o
+// fallback é a da lib, quase sempre mais velha ainda. Com WA_VERSION fixada,
+// não mexe: quem fixou decidiu.
+const CODE_VERSAO_RECUSADA = 405;
+const REBUSCA_VERSAO_MIN_MS = 5 * 60 * 1000;
+let versaoBuscadaEm = 0;
+
+function versaoRecusada(sessionId) {
+  if (String(process.env.WA_VERSION || "").trim()) return;
+  if (Date.now() - versaoBuscadaEm < REBUSCA_VERSAO_MIN_MS) return;
+  versaoBuscadaEm = Date.now();
+  const anterior = waVersionPromise;
+  dbg(`[${sessionId}] ⚠️ WhatsApp recusou a versão (code=405) — buscando a atual`);
+  waVersionPromise = (async () => {
+    const velha = anterior ? await anterior.catch(() => null) : null;
+    try {
+      const { version, isLatest } = await fetchLatestBaileysVersion();
+      if (isLatest || !velha) {
+        dbg(`Versão do WhatsApp Web: ${version.join(".")} (rebuscada após 405)`);
+        return version;
+      }
+    } catch {}
+    dbg(`⚠️ Rebusca da versão falhou — mantendo ${velha.join(".")}`);
+    return velha;
+  })();
+}
+
 async function resolveWAVersion() {
+  versaoBuscadaEm = Date.now();
   const pin = String(process.env.WA_VERSION || "").trim();
   if (pin) {
     const parts = pin.split(".").map(Number);
@@ -324,6 +362,7 @@ async function startSession(sessionId) {
         sessions.delete(sessionId);
         try { fs.rmSync(authPath, { recursive: true, force: true }); } catch {}
       } else {
+        if (code === CODE_VERSAO_RECUSADA) versaoRecusada(sessionId);
         // Reconexão com backoff exponencial (2s, 4s, 8s… teto 30s) para não
         // martelar o servidor do WhatsApp numa queda transitória.
         const delay = Math.min(30000, 2000 * 2 ** (session.retries || 0));
