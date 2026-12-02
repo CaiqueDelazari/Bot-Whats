@@ -124,6 +124,34 @@ function extractText(message) {
   );
 }
 
+// Mensagem que uma pessoa mandou de verdade, mesmo sem texto. Antes a
+// auto-resposta exigia texto, e cliente novo que chegava com áudio ("oi, tem
+// horário hoje?") ficava sem resposta -- na barbearia é o jeito mais comum de
+// puxar conversa (Riady, 02/12/2026). Continua fora o que não é mensagem de
+// gente: reação, enquete, mensagem de protocolo (apagar, editar, chaves).
+const TIPOS_DE_CLIENTE = [
+  "audioMessage",
+  "imageMessage",
+  "videoMessage",
+  "ptvMessage",
+  "documentMessage",
+  "stickerMessage",
+  "contactMessage",
+  "contactsArrayMessage",
+  "locationMessage",
+  "liveLocationMessage",
+];
+function temConteudoDeCliente(message) {
+  if (!message) return false;
+  const m =
+    message.ephemeralMessage?.message ||
+    message.viewOnceMessage?.message ||
+    message.viewOnceMessageV2?.message ||
+    message.documentWithCaptionMessage?.message ||
+    message;
+  return TIPOS_DE_CLIENTE.some((k) => m[k]);
+}
+
 // Mantém só letras, números, hífen e underscore — evita path traversal.
 function sanitize(id) {
   return String(id || "").replace(/[^a-zA-Z0-9_-]/g, "");
@@ -466,8 +494,8 @@ async function startSession(sessionId) {
       if (msg.key?.fromMe) continue; // mensagem minha
       if (jid.endsWith("@g.us")) continue; // grupo
       if (jid === "status@broadcast") continue; // status
-      if (!text) {
-        dbg(`[${sessionId}] skip: sem texto (tipo não suportado)`);
+      if (!text && !temConteudoDeCliente(msg.message)) {
+        dbg(`[${sessionId}] skip: sem conteúdo (tipo não suportado)`);
         continue;
       }
 
