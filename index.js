@@ -225,6 +225,66 @@ async function resolveWAVersion() {
   return version;
 }
 
+// ── Fila offline: pedir lote até o fim ──────────────────────────────────────
+// Ao conectar, o WhatsApp entrega o que ficou acumulado em lotes de 100, um
+// por pedido `offline_batch`. O Baileys (até 7.0.0) pede UM lote e nunca mais:
+// se havia mais de 100 itens, o servidor segura o resto — inclusive o que
+// chega ao vivo. A sessão parece conectada e envia, mas não recebe nada; cada
+// reconexão lê só mais um lote, entregue como "append" (que a auto-resposta
+// ignora). Bug aberto em WhiskeySockets/Baileys#2954.
+//
+// Foi o que aconteceu em 02/12/2026: depois de um dia fora pelo 405, as
+// sessões voltaram com centenas de itens pendentes (status, grupos, recibos).
+// A partir das 8h50 nenhuma recebia mais mensagem; o Riady chegou a reler o QR.
+//
+// Aqui repetimos o que o PR #2926 faz dentro da lib, sem tocar nela: a cada
+// 100 stanzas offline, e a cada 10s enquanto o `<ib><offline>` final não
+// chega, pede mais um lote. O primeiro pedido continua sendo o da própria lib.
+const LOTE_OFFLINE = 100;
+const REPEDIR_LOTE_MS = 10_000;
+
+function drenarFilaOffline(sessionId, sock) {
+  const ws = sock.ws;
+  if (!ws?.on || typeof sock.sendNode !== "function") return;
+  let recebidos = 0;
+  let lotes = 1; // o primeiro é da lib
+  let fim = false;
+  let timer = null;
+  const sessaoTrocada = () => sessions.get(sessionId)?.sock !== sock;
+  const parar = () => {
+    fim = true;
+    if (timer) clearInterval(timer);
+    timer = null;
+  };
+  const pedirLote = async () => {
+    if (fim || sessaoTrocada()) return parar();
+    recebidos = 0;
+    lotes++;
+    try {
+      await sock.sendNode({
+        tag: "ib",
+        attrs: {},
+        content: [{ tag: "offline_batch", attrs: { count: String(LOTE_OFFLINE) } }],
+      });
+    } catch {}
+  };
+
+  ws.on("frame", (frame) => {
+    if (fim || !frame || frame instanceof Uint8Array || frame.attrs?.offline === undefined) return;
+    if (++recebidos >= LOTE_OFFLINE) void pedirLote();
+  });
+  ws.on("CB:ib,,offline_preview", () => {
+    if (timer) clearInterval(timer);
+    timer = setInterval(() => void pedirLote(), REPEDIR_LOTE_MS);
+  });
+  ws.on("CB:ib,,offline", (node) => {
+    const qtd = node?.content?.find?.((c) => c.tag === "offline")?.attrs?.count;
+    if (lotes > 1) dbg(`[${sessionId}] fila offline drenada em ${lotes} lotes (${qtd ?? "?"} itens)`);
+    parar();
+  });
+  ws.on("close", parar);
+}
+
 async function startSession(sessionId) {
   let session = sessions.get(sessionId);
   // Já está rodando OU em pleno processo de subir um socket: não cria outro.
@@ -294,6 +354,7 @@ async function startSession(sessionId) {
   session.connecting = false;
 
   sock.ev.on("creds.update", saveCreds);
+  drenarFilaOffline(sessionId, sock);
 
   // ── Batimento de recebimento (é o que alimenta o watchdog) ───────────────
   // QUALQUER evento vindo do WhatsApp conta como "a sessão ainda ouve". Antes
