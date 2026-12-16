@@ -3,9 +3,9 @@ const QRCode = require("qrcode");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const { useAtomicMultiFileAuthState } = require("./auth-state");
 const {
   makeWASocket,
-  useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
@@ -339,7 +339,7 @@ async function startSession(sessionId) {
   // Removida (POST /remover) enquanto esperava: não sobe socket nem recria a pasta.
   if (sessions.get(sessionId) !== session) return session;
   try {
-    ({ state, saveCreds } = await useMultiFileAuthState(authPath));
+    ({ state, saveCreds } = await useAtomicMultiFileAuthState(authPath, (l) => dbg(`[${sessionId}] ${l}`)));
   } catch (err) {
     // Falha ao iniciar (ex.: sem rede): libera o guard e tenta de novo depois.
     session.connecting = false;
@@ -381,7 +381,16 @@ async function startSession(sessionId) {
   session.sock = sock;
   session.connecting = false;
 
-  sock.ev.on("creds.update", saveCreds);
+  // Falha ao gravar a credencial (ex.: Volume cheio) não pode virar rejeição
+  // solta: no Node 20 isso derruba o processo e todas as lojas juntas. A
+  // gravação é atômica, então o creds.json anterior continua valendo; aqui só
+  // registra e tenta abrir espaço para a próxima.
+  sock.ev.on("creds.update", () => {
+    saveCreds().catch((err) => {
+      dbg(`[${sessionId}] ⚠️ não gravou creds.json: ${err.code || err.message}`);
+      if (err.code === "ENOSPC") liberarEspaco("disco cheio ao gravar credencial", true);
+    });
+  });
   drenarFilaOffline(sessionId, sock);
 
   // ── Batimento de recebimento (é o que alimenta o watchdog) ───────────────
@@ -1267,6 +1276,77 @@ function resyncSession(sessionId, motivo) {
   return apagados;
 }
 
+// ── Limpeza do Volume ───────────────────────────────────────────────────────
+// Em 16/12/2026 o Volume chegou a 99%, o bot caiu com ENOSPC duas vezes e três
+// lojas perderam o pareamento. O /disco já mostrava o espaço, mas ninguém o
+// abria; a limpeza tem que ser sozinha.
+//
+// O que cresce sem parar são arquivos de criptografia de poucos bytes, cada um
+// comendo um bloco inteiro do disco:
+//  - sender-key-*@g.us: chaves de GRUPO. O bot ignora grupo (não responde nem
+//    envia), então apagar não tira nada de quem usa. Se chegar mensagem do
+//    grupo de novo, o WhatsApp manda a chave outra vez.
+//  - session-*: uma por aparelho de cada cliente que já conversou. A de quem não
+//    fala há muito tempo pode sair: na próxima mensagem a sessão se refaz
+//    sozinha (o mesmo que o /resync faz, só que para todas).
+// Nunca mexe em creds.json, pre-key-*, app-state-sync-* nem em config.
+const LIMPEZA_DIAS = Number(process.env.LIMPEZA_DIAS || 30);
+const LIMPEZA_AGRESSIVA_DIAS = 2;
+const LIVRE_MINIMO_MB = Number(process.env.LIVRE_MINIMO_MB || 50);
+const LIMPEZA_CADA_MS = 60 * 60 * 1000;
+
+function livreMb() {
+  try {
+    const f = fs.statfsSync(AUTH_DIR);
+    return Math.round((f.bavail * f.bsize) / 1048576);
+  } catch {
+    return null;
+  }
+}
+
+let limpandoDesde = 0;
+function liberarEspaco(motivo, agressivo = false) {
+  // Várias sessões batem no ENOSPC no mesmo segundo: uma limpeza basta.
+  if (Date.now() - limpandoDesde < 60 * 1000) return;
+  limpandoDesde = Date.now();
+  const antes = livreMb();
+  if (!agressivo && antes != null && antes < LIVRE_MINIMO_MB) agressivo = true;
+  const limiteMs = (agressivo ? LIMPEZA_AGRESSIVA_DIAS : LIMPEZA_DIAS) * 24 * 60 * 60 * 1000;
+  const agora = Date.now();
+  let grupo = 0, velhas = 0;
+  let dirs = [];
+  try {
+    dirs = fs.readdirSync(AUTH_DIR, { withFileTypes: true }).filter((d) => d.isDirectory());
+  } catch {
+    return;
+  }
+  for (const d of dirs) {
+    const pasta = path.join(AUTH_DIR, d.name);
+    let arquivos = [];
+    try { arquivos = fs.readdirSync(pasta); } catch { continue; }
+    for (const f of arquivos) {
+      const p = path.join(pasta, f);
+      if (/^sender-key(-memory)?-.*@g\.us/.test(f)) {
+        try { fs.unlinkSync(p); grupo++; } catch {}
+        continue;
+      }
+      if (f.startsWith("session-")) {
+        try {
+          if (agora - fs.statSync(p).mtimeMs > limiteMs) { fs.unlinkSync(p); velhas++; }
+        } catch {}
+      }
+    }
+  }
+  if (agressivo) {
+    try { fs.rmSync(`${LOG_PATH}.1`, { force: true }); } catch {}
+  }
+  dbg(
+    `🧹 limpeza do Volume (${motivo}): ${grupo} chaves de grupo e ${velhas} sessões ` +
+      `paradas há +${agressivo ? LIMPEZA_AGRESSIVA_DIAS : LIMPEZA_DIAS} dias apagadas. ` +
+      `Livre: ${antes ?? "?"} MB → ${livreMb() ?? "?"} MB`
+  );
+}
+
 function softReconnect(sessionId, reason) {
   const session = sessions.get(sessionId);
   if (!session) return;
@@ -1333,8 +1413,28 @@ function watchdogTick() {
   }
 }
 
+// Um erro solto não pode derrubar todas as lojas. Em 16/12/2026 um ENOSPC sem
+// tratamento matou o processo duas vezes, e cada queda no meio de uma gravação
+// era uma chance de perder credencial. Erro de disco: registra, limpa e segue.
+// Qualquer outro erro inesperado continua derrubando (estado desconhecido), e o
+// Railway sobe de novo.
+process.on("unhandledRejection", (err) => {
+  dbg(`⚠️ rejeição sem tratamento: ${err?.code || ""} ${err?.message || err}`);
+  if (err?.code === "ENOSPC") liberarEspaco("disco cheio", true);
+});
+process.on("uncaughtException", (err) => {
+  dbg(`⚠️ exceção sem tratamento: ${err?.code || ""} ${err?.message || err}`);
+  if (err?.code === "ENOSPC") return liberarEspaco("disco cheio", true);
+  console.error(err);
+  process.exit(1);
+});
+
 app.listen(PORT, () => {
   console.log(`Bot rodando na porta ${PORT}`);
+  // Limpa ANTES de subir as sessões: com o disco cheio, a primeira gravação de
+  // cada uma já falharia.
+  liberarEspaco("boot");
+  setInterval(() => liberarEspaco("rotina"), LIMPEZA_CADA_MS);
   restoreSessions();
   // Recarrega as pesquisas de satisfação pendentes e reprograma os envios.
   loadSurveys();
