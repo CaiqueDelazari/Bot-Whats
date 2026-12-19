@@ -4,6 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const { useAtomicMultiFileAuthState } = require("./auth-state");
+const { podarPreKeys } = require("./prekeys");
 const {
   makeWASocket,
   DisconnectReason,
@@ -60,6 +61,8 @@ const ALERT_TO = String(process.env.ALERT_TO || "").replace(/\D/g, "");
 
 // Uma sessão por cliente/número. sessionId -> { sock, isConnected, lastQR }
 const sessions = new Map();
+// Pre-keys que o Baileys gerou por sessão desde o boot (ver prekeys.js).
+const preKeysGeradas = new Map();
 // Última auto-resposta por contato: "sessionId:jid" -> timestamp.
 const lastReply = new Map();
 
@@ -350,7 +353,24 @@ async function startSession(sessionId) {
     return session;
   }
   if (sessions.get(sessionId) !== session) return session;
-  const logger = P({ level: "silent" });
+  // O Baileys só se explica pelo logger, e silencioso ninguém via a geração de
+  // pre-keys que encheu o Volume. Daqui só sai o que é de pre-key: o motivo de
+  // upload no login vai pro dbg; os uploads de rotina (5 por vez, o tempo
+  // todo) só somam no contador, que aparece no resumo da limpeza a cada hora —
+  // senão inundavam o buffer do /debug e empurravam pra fora o resto.
+  const logger = P({ level: "info" }, {
+    write(linha) {
+      if (!/pre-?key/i.test(linha)) return;
+      let o;
+      try { o = JSON.parse(linha); } catch { return; }
+      // Cada tentativa (inclusive as de retry) gera um lote novo de chaves.
+      if (o.msg === "uploading pre-keys") {
+        preKeysGeradas.set(sessionId, (preKeysGeradas.get(sessionId) || 0) + (o.count || 0));
+      } else if (/^Uploading PreKeys due to|pre-keys found on server/.test(o.msg || "")) {
+        dbg(`[${sessionId}] baileys: ${o.msg}`);
+      }
+    },
+  });
 
   const sock = makeWASocket({
     version,
@@ -1289,7 +1309,9 @@ function resyncSession(sessionId, motivo) {
 //  - session-*: uma por aparelho de cada cliente que já conversou. A de quem não
 //    fala há muito tempo pode sair: na próxima mensagem a sessão se refaz
 //    sozinha (o mesmo que o /resync faz, só que para todas).
-// Nunca mexe em creds.json, pre-key-*, app-state-sync-* nem em config.
+//  - pre-key-*: só as órfãs — de credencial anterior ou fora do lote que o
+//    servidor ainda pode entregar. A regra e os prazos estão em prekeys.js.
+// Nunca mexe em creds.json, app-state-sync-* nem em config.
 const LIMPEZA_DIAS = Number(process.env.LIMPEZA_DIAS || 30);
 const LIMPEZA_AGRESSIVA_DIAS = 2;
 const LIVRE_MINIMO_MB = Number(process.env.LIVRE_MINIMO_MB || 50);
@@ -1313,7 +1335,7 @@ function liberarEspaco(motivo, agressivo = false) {
   if (!agressivo && antes != null && antes < LIVRE_MINIMO_MB) agressivo = true;
   const limiteMs = (agressivo ? LIMPEZA_AGRESSIVA_DIAS : LIMPEZA_DIAS) * 24 * 60 * 60 * 1000;
   const agora = Date.now();
-  let grupo = 0, velhas = 0;
+  let grupo = 0, velhas = 0, preKeys = 0;
   let dirs = [];
   try {
     dirs = fs.readdirSync(AUTH_DIR, { withFileTypes: true }).filter((d) => d.isDirectory());
@@ -1322,6 +1344,11 @@ function liberarEspaco(motivo, agressivo = false) {
   }
   for (const d of dirs) {
     const pasta = path.join(AUTH_DIR, d.name);
+    // Pre-keys órfãs: a maior parte do Volume (ver prekeys.js).
+    try {
+      const r = podarPreKeys(pasta);
+      preKeys += r.velhas + r.outraCredencial;
+    } catch {}
     let arquivos = [];
     try { arquivos = fs.readdirSync(pasta); } catch { continue; }
     for (const f of arquivos) {
@@ -1341,10 +1368,14 @@ function liberarEspaco(motivo, agressivo = false) {
     try { fs.rmSync(`${LOG_PATH}.1`, { force: true }); } catch {}
   }
   dbg(
-    `🧹 limpeza do Volume (${motivo}): ${grupo} chaves de grupo e ${velhas} sessões ` +
-      `paradas há +${agressivo ? LIMPEZA_AGRESSIVA_DIAS : LIMPEZA_DIAS} dias apagadas. ` +
+    `🧹 limpeza do Volume (${motivo}): ${preKeys} pre-keys órfãs, ${grupo} chaves de grupo e ` +
+      `${velhas} sessões paradas há +${agressivo ? LIMPEZA_AGRESSIVA_DIAS : LIMPEZA_DIAS} dias apagadas. ` +
       `Livre: ${antes ?? "?"} MB → ${livreMb() ?? "?"} MB`
   );
+  if (preKeysGeradas.size) {
+    const porLoja = [...preKeysGeradas].map(([s, n]) => `${s}=${n}`).join(", ");
+    dbg(`🔑 pre-keys geradas pelo Baileys desde o boot: ${porLoja}`);
+  }
 }
 
 function softReconnect(sessionId, reason) {
